@@ -98,6 +98,12 @@ equipe de uma entrega é o dono mais quem aponta para ele. A coleta regrava só
 as linhas de origem `gitlab`; as de origem `manual` são do professor e nunca
 são tocadas, inclusive vencendo o que a API disser sobre o mesmo aluno.
 
+A coleta compara o que apurou com o que já estava gravado e devolve as pioras
+em `ResumoColeta.Regressoes`, que o `coletar` imprime e a TUI põe nos detalhes
+da tarefa. Entrega que era `entregue` e deixou de ser, ou aluno que sumiu de
+uma entrega em dupla, quase sempre vira e-mail, e o professor precisa ver isso
+antes de publicar a tabela no material.
+
 `verificacoes.csv` guarda o commit verificado. Quando ele difere do commit da
 entrega corrente, o resultado está velho, e a tela de correção marca isso com
 `!` em vez de fingir que o veredito ainda vale.
@@ -189,13 +195,13 @@ resolve.
 | `classroom exercicios` | lista, adiciona, edita e arquiva exercícios |
 | `classroom coletar` | percorre alunos e exercícios e classifica a entrega |
 | `classroom status` | panorama: cadastro pendente e situação de cada exercício |
+| `classroom resumo` | as contagens do `status` por exercício; `--json` imprime o contrato que o `painel` lê |
 | `classroom alunos` | o cadastro, com grupo e situação da conta |
 | `classroom alunos editar` | fixa o login ou o grupo de um aluno específico |
 | `classroom equipes` | entregas feitas por mais de um aluno, com `vincular` e `desvincular` |
 | `classroom relatorio` | tabela de entregas em markdown, para o professor ou para o material |
 | `classroom clonar` | baixa os forks e posiciona cada clone no commit avaliado |
 | `classroom abrir` | abre o clone no editor, ou o projeto no navegador |
-| `classroom resumo` | as contagens do `status` por exercício; `--json` imprime o contrato que o `painel` lê |
 | `classroom verificar` | roda a suíte do exercício sobre os clones, em contêiner |
 | `classroom corrigir` | interface interativa de correção |
 | `classroom devolutiva` | publica o comentário da correção como issue no fork do aluno |
@@ -265,8 +271,12 @@ Regras que o código precisa manter:
   modelo. O modelo acumula os forks de todos os semestres (mais de quatrocentos
   em 2026/2) e listá-los custava quarenta e cinco segundos para descartar quase
   tudo;
-- falha na descoberta não interrompe a coleta. Sem ela, cada aluno é avaliado
-  pelo próprio grupo, que era o comportamento anterior à fase 5;
+- falha na descoberta não interrompe a coleta, mas também não pode passar por
+  resposta negativa. A consulta que não responde vira `FalhaEquipe`, e a
+  gravação preserva a entrega e o vínculo da rodada anterior dos alunos
+  afetados em vez de apagá-los. Sem isso, um 429 num fork só tirava a dupla do
+  relatório publicado e a devolvia na coleta seguinte, que foi o relato de
+  25/09/2026;
 - membro que não está no cadastro da turma não vira vínculo, mas é registrado
   em `Resultado.Desconhecidos` e contado no fim da coleta. O login que não é o
   GRR é o motivo mais comum de uma dupla passar despercebida, e ignorar em
@@ -287,16 +297,6 @@ sozinha e mostra os logins sem dono com um palpite de quem são, de
 quando o candidato é único. O palpite nunca grava nada, porque errar aqui
 significa atribuir a entrega de um aluno a outro.
 
-## Devolutiva ao aluno
-
-O comentário da correção fica em `notas.csv` e não chega a quem entregou.
-`classroom devolutiva` o publica como issue no fork do aluno, e grava em
-`devolutivas.csv` o que foi publicado.
-
-Decisões que o código respeita:
-
-- **a issue não leva nota**, nem no título nem no corpo. A nota vive no
-  `diario` e no UFPR Virtual, e um segundo lugar teria de acompanhar toda
 ## Resumo para o painel
 
 `classroom resumo --json` é a fronteira com o `painel`
@@ -323,6 +323,16 @@ A turma fictícia do teste fica solta em `internal/cli/testdata`, e não dentro
 de um `.classroom/`, porque o `.gitignore` bloqueia esse nome e todo `*.csv`
 fora de `internal/*/testdata/`.
 
+## Devolutiva ao aluno
+
+O comentário da correção fica em `notas.csv` e não chega a quem entregou.
+`classroom devolutiva` o publica como issue no fork do aluno, e grava em
+`devolutivas.csv` o que foi publicado.
+
+Decisões que o código respeita:
+
+- **a issue não leva nota**, nem no título nem no corpo. A nota vive no
+  `diario` e no UFPR Virtual, e um segundo lugar teria de acompanhar toda
   recorreção;
 - **o ensaio é o padrão.** Sem `--aplicar`, nada é enviado ao GitLab. Com
   `--texto`, o ensaio mostra o corpo de cada aluno em vez da tabela, e o corpo
@@ -358,6 +368,44 @@ fora de `internal/*/testdata/`.
 Publicar é escrita, e escrita exige token com escopo `api`. O `read_api` da
 coleta não abre issue, e o gitlab.com recusa com 404 de projeto inexistente: o
 erro precisa dizer isso com todas as letras.
+
+### Respostas do aluno
+
+`classroom devolutiva --respostas` lê as issues já publicadas e monta a fila de
+quem comentou e continua esperando. O aluno responde na issue, e isso chega ao
+professor só como e-mail no meio dos outros: sem menção direta, o GitLab não
+cria nem item em Tarefas.
+
+- **a situação sai da issue, e nunca de marca local.** `sem resposta` é a issue
+  que ninguém comentou, `aguardando` é a que tem comentário de outra pessoa
+  depois do último do professor, e `respondida` é aquela em que o professor
+  falou por último. Gravar "respondida" em `devolutivas.csv` criaria um segundo
+  lugar onde a verdade mora, e ele envelheceria em silêncio;
+- o login do professor vem de `Cliente.Eu()`, e não de configuração: o token
+  pode ser trocado por outro dono;
+- comentário com `system: true` é mudança de rótulo e afins, e fica fora da
+  classificação. Comentário de terceiro conta como do aluno, porque na entrega
+  em dupla quem pergunta costuma ser o colega;
+- issue fechada fica de fora sempre. A abertura é conferida pela listagem de
+  issues do projeto, que só traz as abertas e já é memorizada por projeto;
+- a ordem dentro do exercício é do comentário mais antigo para o mais recente,
+  que é a fila de quem espera há mais tempo;
+- `--respostas` não publica nada e recusa `--aplicar`, `--confirmar` e
+  `--refazer`;
+- custo: uma requisição de comentários por issue. `--exercicio` restringe a
+  varredura, e é o uso esperado depois de publicar a rodada. Se isso um dia
+  doer, a otimização é filtrar antes por
+  `GET /issues?scope=created_by_me&updated_after=<menor publicado_em>`.
+
+Responder fora da issue deixa a linha em `aguardando` para sempre, e o conserto
+é comentar na issue que o assunto foi tratado em aula. É consequência assumida
+da escolha acima.
+
+Vocabulário: a interface do gitlab.com chama issue de *work item*, mas a API
+REST v4 continua em `/projects/:id/issues` e `/issues/:iid/notes`. O código, a
+interface `Cliente` e a coluna de `devolutivas.csv` mantêm `issue`. No texto
+que o aluno lê, a palavra não aparece: "responda aqui mesmo" serve a qualquer
+rótulo que o GitLab adote.
 
 ## Interface interativa
 
@@ -434,8 +482,9 @@ reentrega de uma parte do trabalho num ramo próprio do fork, enquanto o ramo
 padrão avança para a parte seguinte no mesmo repositório. Com ramo, só os
 commits dele contam, e a existência é conferida por `Ramos`, nunca pela lista
 de commits. Para o professor, `sem_ramo` é "não pediu reentrega, mantém a
-nota": fica fora de `Pendentes`, e `podeMelhorar` o deixa seguir para o fork
-do colega de dupla.
+nota": fica fora de `Pendentes`, `PiorQue` devolve falso para ele (senão
+cadastrar o ramo listaria a turma inteira como piora) e `podeMelhorar` o
+deixa seguir para o fork do colega de dupla.
 
 Duas escolhas que valem manter:
 
@@ -445,7 +494,12 @@ Duas escolhas que valem manter:
   separado: `sem_conta` vem da consulta ao usuário, `sem_acesso` do grupo que
   aparece sem o professor associado.
 - `erro` é falha de rede ou de API, e não veredito sobre o aluno. Recoletar
-  resolve, e por isso ele não se mistura às demais situações.
+  resolve, e por isso ele não se mistura às demais situações. Pela mesma razão,
+  `grupo_invisivel` só sai de resposta do GitLab: consulta que falha preserva o
+  grupo e a situação que estavam no cadastro e é devolvida como `FalhaAluno`.
+  Gravar o rótulo por causa de um 429 apagava o grupo do aluno, e na coleta
+  seguinte o fork dele deixava de ser varrido, o que derrubava a dupla de quem
+  entregou dentro dele.
 - `sem_acesso` bloqueia a entrega só quando o grupo também não abre. O grupo
   sem a associação do professor costuma continuar legível, porque o
   repositório é fork de um modelo da disciplina, e nesse caso a entrega conta:

@@ -35,6 +35,51 @@ type Resultado struct {
 	Vinculos []turma.Vinculo
 	// Desconhecidos são os membros de fork que não casam com nenhum aluno.
 	Desconhecidos []MembroDesconhecido
+	// Falhas são as consultas que não chegaram a responder. Elas não são
+	// veredito sobre aluno nenhum, e quem grava precisa saber disso para não
+	// apagar o que já estava apurado.
+	Falhas Falhas
+}
+
+// Falhas reúne as consultas que a coleta não conseguiu fazer, separadas por
+// fase, porque o alcance do estrago é diferente em cada uma.
+type Falhas struct {
+	Alunos  []FalhaAluno
+	Equipes []FalhaEquipe
+}
+
+// Vazio informa se a coleta correu inteira.
+func (f Falhas) Vazio() bool { return len(f.Alunos) == 0 && len(f.Equipes) == 0 }
+
+// Total conta as consultas perdidas nas duas fases.
+func (f Falhas) Total() int { return len(f.Alunos) + len(f.Equipes) }
+
+// FalhaAluno é a resolução de grupo que terminou sem resposta por erro de
+// consulta, e não por o grupo não existir.
+//
+// Sem essa distinção, um 429 na listagem vira grupo_invisivel, o grupo some do
+// cadastro e na coleta seguinte o fork do aluno deixa de ser varrido, o que
+// derruba também a dupla de quem entregou dentro dele.
+type FalhaAluno struct {
+	GRR   string
+	Nome  string
+	Grupo string // o que estava gravado no cadastro, e foi preservado
+	Erro  string
+}
+
+// FalhaEquipe é o fork cuja lista de membros não pôde ser lida.
+//
+// É a falha que faz a entrega em dupla sumir: sem os membros, o colega que não
+// é dono do fork passa a sem_fork, e a gravação apaga o vínculo.
+type FalhaEquipe struct {
+	Exercicio string
+	DonoGRR   string
+	DonoNome  string
+	Grupo     string
+	// Projeto fica vazio quando a falha foi antes de achar o fork, na
+	// listagem dos projetos do grupo.
+	Projeto string
+	Erro    string
 }
 
 // MembroDesconhecido é alguém adicionado ao fork de um aluno cujo login não
@@ -57,7 +102,7 @@ type MembroDesconhecido struct {
 // Reconciliar resolve o grupo e a situação da conta de cada aluno, sem olhar
 // exercício nenhum. É o que o comando sync usa.
 func (c *Coletor) Reconciliar(ctx context.Context, alunos []turma.Aluno) ([]turma.Aluno, error) {
-	out := c.resolverGrupos(ctx, alunos, "")
+	out, _ := c.resolverGrupos(ctx, alunos, "")
 	return out, ctx.Err()
 }
 
@@ -68,11 +113,11 @@ func (c *Coletor) Reconciliar(ctx context.Context, alunos []turma.Aluno) ([]turm
 // existe porque a entrega em dupla mora no grupo de um só dos integrantes, e
 // só a lista de membros do fork revela o outro.
 func (c *Coletor) Coletar(ctx context.Context, alunos []turma.Aluno, exercicios []turma.Exercicio) (Resultado, error) {
-	atualizados := c.resolverGrupos(ctx, alunos, "grupos")
+	atualizados, falhasDeAluno := c.resolverGrupos(ctx, alunos, "grupos")
 	if err := ctx.Err(); err != nil {
 		return Resultado{}, err
 	}
-	equipes, desconhecidos := c.descobrirEquipes(ctx, atualizados, exercicios)
+	equipes, desconhecidos, falhasDeEquipe := c.descobrirEquipes(ctx, atualizados, exercicios)
 	if err := ctx.Err(); err != nil {
 		return Resultado{}, err
 	}
@@ -86,6 +131,7 @@ func (c *Coletor) Coletar(ctx context.Context, alunos []turma.Aluno, exercicios 
 	return Resultado{
 		Entregas: entregas, Alunos: atualizados,
 		Vinculos: vinculos, Desconhecidos: desconhecidos,
+		Falhas: Falhas{Alunos: falhasDeAluno, Equipes: falhasDeEquipe},
 	}, nil
 }
 
@@ -93,19 +139,38 @@ func (c *Coletor) Coletar(ctx context.Context, alunos []turma.Aluno, exercicios 
 
 // resolverGrupos descobre o grupo e a situação da conta de cada aluno, em
 // paralelo.
-func (c *Coletor) resolverGrupos(ctx context.Context, alunos []turma.Aluno, fase string) []turma.Aluno {
+// A consulta que falha não rebaixa ninguém: o aluno fica com o grupo e a
+// situação que já estavam no cadastro, e a falha é devolvida para quem grava
+// saber que aquela linha não foi apurada nesta rodada.
+func (c *Coletor) resolverGrupos(ctx context.Context, alunos []turma.Aluno, fase string) ([]turma.Aluno, []FalhaAluno) {
 	out := make([]turma.Aluno, len(alunos))
 	copy(out, alunos)
+	// Uma posição por aluno, preenchida pelo próprio trabalhador, para a lista
+	// final sair na ordem do cadastro e não na de quem terminou primeiro.
+	falhas := make([]*FalhaAluno, len(out))
 
 	c.emParalelo(ctx, len(out), func(i int) {
 		a := out[i]
-		grupo, sit := c.resolverGrupo(a)
+		grupo, sit, err := c.resolverGrupo(a)
+		if err != nil {
+			falhas[i] = &FalhaAluno{
+				GRR: a.GRR, Nome: a.Nome, Grupo: a.Grupo, Erro: err.Error(),
+			}
+			return // preserva o que o cadastro já dizia, VerificadoEm incluído
+		}
 		a.Grupo, a.SituacaoConta, a.VerificadoEm = grupo, sit, time.Now()
 		out[i] = a
 	}, func(feito, total, i int) {
 		c.avisar(feito, total, fase, out[i].Nome)
 	})
-	return out
+
+	var lista []FalhaAluno
+	for _, f := range falhas {
+		if f != nil {
+			lista = append(lista, *f)
+		}
+	}
+	return out, lista
 }
 
 // avisar monta o rótulo do progresso, com a fase na frente quando há mais de
@@ -134,7 +199,12 @@ func (c *Coletor) avisar(feito, total int, fase, item string) {
 // grupo abandonado enquanto o fork está no outro. Fixar à mão um nome fora do
 // padrão continua valendo: nesse caso não há grupo com o nome esperado para
 // competir.
-func (c *Coletor) resolverGrupo(a turma.Aluno) (string, turma.SituacaoConta) {
+// O terceiro retorno é o erro que impediu de concluir. Ele vem preenchido só
+// quando a consulta não respondeu: grupo que de fato não existe devolve
+// grupo_invisivel com erro nulo, como sempre. A separação existe porque o
+// rótulo grupo_invisivel gravado por causa de um 429 apaga o grupo do
+// cadastro, e na coleta seguinte o fork do aluno deixa de ser varrido.
+func (c *Coletor) resolverGrupo(a turma.Aluno) (string, turma.SituacaoConta, error) {
 	esperados := c.esperados(a)
 
 	var candidatos []string
@@ -147,26 +217,40 @@ func (c *Coletor) resolverGrupo(a turma.Aluno) (string, turma.SituacaoConta) {
 		candidatos = append(candidatos, a.Grupo)
 	}
 
+	// falha guarda o primeiro erro encontrado. Ele só é devolvido se nenhuma
+	// tentativa posterior chegar a uma resposta: achar o grupo depois de um
+	// erro numa via mais barata é resposta conclusiva.
+	var falha error
+
 	// A listagem dos grupos da turma responde de uma vez, para todos os
 	// alunos, a pergunta cara: em quais deles o professor é reporter.
-	meus := c.gruposDaTurma()
+	meus, err := c.gruposDaTurma()
+	if err != nil {
+		falha = err
+	}
 	for _, cand := range candidatos {
 		g, ok := meus[strings.ToLower(cand)]
 		if !ok {
 			continue
 		}
 		if contem(esperados, g.Caminho) {
-			return g.Caminho, turma.ContaOK
+			return g.Caminho, turma.ContaOK, nil
 		}
 		// Associação a um grupo fora do padrão. Antes de aceitar, conferir se
 		// existe um com o nome esperado: o aluno que erra o nome costuma
 		// criar um grupo novo em vez de mudar a URL, e esquecer de repetir o
 		// convite. O trabalho fica no grupo novo, e apontar para o antigo
 		// esconderia a entrega.
-		if outro := c.grupoEsperadoVisivel(esperados); outro != "" {
-			return outro, turma.ContaSemAcesso
+		outro, err := c.grupoEsperadoVisivel(esperados)
+		if outro != "" {
+			return outro, turma.ContaSemAcesso, nil
 		}
-		return g.Caminho, turma.ContaGrupoDivergente
+		if err != nil {
+			// Sem saber se o grupo do padrão existe, não dá para decidir entre
+			// sem_acesso e grupo_divergente.
+			return g.Caminho, turma.ContaGrupoDivergente, err
+		}
+		return g.Caminho, turma.ContaGrupoDivergente, nil
 	}
 
 	// Fora da listagem da turma: o grupo pode ter nome que não casa com o
@@ -175,17 +259,28 @@ func (c *Coletor) resolverGrupo(a turma.Aluno) (string, turma.SituacaoConta) {
 	// busca por texto.
 	for _, cand := range candidatos {
 		g, err := c.Cliente.Grupo(cand)
-		if err != nil || g == nil {
+		if err != nil {
+			if falha == nil {
+				falha = err
+			}
+			continue
+		}
+		if g == nil {
 			continue
 		}
 		membro, err := c.Cliente.MembroDoGrupo(g.Caminho)
-		if err != nil || !membro {
-			return g.Caminho, turma.ContaSemAcesso
+		if err != nil {
+			// Não dá para dizer se o professor está associado, e sem_acesso
+			// bloquearia a entrega de quem talvez esteja tudo certo.
+			return g.Caminho, turma.ContaSemAcesso, err
+		}
+		if !membro {
+			return g.Caminho, turma.ContaSemAcesso, nil
 		}
 		if !contem(esperados, g.Caminho) {
-			return g.Caminho, turma.ContaGrupoDivergente
+			return g.Caminho, turma.ContaGrupoDivergente, nil
 		}
-		return g.Caminho, turma.ContaOK
+		return g.Caminho, turma.ContaOK, nil
 	}
 
 	// Sobrou o grupo com nome fora do padrão. A busca por texto vem antes da
@@ -193,48 +288,66 @@ func (c *Coletor) resolverGrupo(a turma.Aluno) (string, turma.SituacaoConta) {
 	// GRR ainda pode ter um grupo com o GRR no nome: perguntar primeiro pela
 	// conta o marcaria como sem conta e esconderia a entrega dele.
 	if login := turma.UsuarioGitLab(a.GRR); login != "" {
-		if grupos, err := c.Cliente.GruposComAcesso(login); err == nil {
-			for _, g := range grupos {
-				if strings.Contains(strings.ToLower(g.Caminho), login) {
-					return g.Caminho, turma.ContaGrupoDivergente
-				}
+		grupos, err := c.Cliente.GruposComAcesso(login)
+		if err != nil && falha == nil {
+			falha = err
+		}
+		for _, g := range grupos {
+			if strings.Contains(strings.ToLower(g.Caminho), login) {
+				return g.Caminho, turma.ContaGrupoDivergente, nil
 			}
 		}
 	}
 
-	if existe, err := c.Cliente.UsuarioExiste(a.UsuarioEsperado()); err == nil && !existe {
-		return "", turma.ContaSemUsuario
+	existe, err := c.Cliente.UsuarioExiste(a.UsuarioEsperado())
+	if err != nil {
+		if falha == nil {
+			falha = err
+		}
+	} else if !existe {
+		return "", turma.ContaSemUsuario, nil
 	}
-	return "", turma.ContaGrupoInvisivel
+	return "", turma.ContaGrupoInvisivel, falha
 }
 
 // grupoEsperadoVisivel devolve o primeiro nome do padrão que existe no
 // GitLab, mesmo sem o professor associado. Só é consultado para o aluno cuja
 // associação caiu num grupo fora do padrão, que são poucos por turma.
-func (c *Coletor) grupoEsperadoVisivel(esperados []string) string {
+//
+// O erro devolvido significa que a pergunta ficou sem resposta, e não que o
+// grupo do padrão não existe.
+func (c *Coletor) grupoEsperadoVisivel(esperados []string) (string, error) {
+	var falha error
 	for _, e := range esperados {
 		if e == "" {
 			continue
 		}
-		if g, err := c.Cliente.Grupo(e); err == nil && g != nil {
-			return g.Caminho
+		g, err := c.Cliente.Grupo(e)
+		if err != nil {
+			if falha == nil {
+				falha = err
+			}
+			continue
+		}
+		if g != nil {
+			return g.Caminho, nil
 		}
 	}
-	return ""
+	return "", falha
 }
 
 // gruposDaTurma devolve, por caminho em minúsculas, os grupos da turma em que
 // o professor tem acesso de reporter ou mais.
-func (c *Coletor) gruposDaTurma() map[string]gl.Grupo {
+func (c *Coletor) gruposDaTurma() (map[string]gl.Grupo, error) {
 	grupos, err := c.Cliente.GruposComAcesso(c.Config.PrefixoGrupo())
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make(map[string]gl.Grupo, len(grupos))
 	for _, g := range grupos {
 		out[strings.ToLower(g.Caminho)] = g
 	}
-	return out
+	return out, nil
 }
 
 // esperados devolve os nomes de grupo aceitos como dentro do padrão para o
@@ -282,10 +395,14 @@ func (e equipes) convite(exercicio, grr string) (convite, bool) {
 // grupo já são consultados na fase seguinte, então aqui eles saem do cache.
 //
 // Falha aqui não interrompe a coleta: sem a descoberta, cada aluno é avaliado
-// pelo próprio grupo, que era o comportamento anterior.
-func (c *Coletor) descobrirEquipes(ctx context.Context, alunos []turma.Aluno, exercicios []turma.Exercicio) (equipes, []MembroDesconhecido) {
+// pelo próprio grupo, que era o comportamento anterior. O que ela não pode
+// fazer é passar por resposta negativa. O fork cuja lista de membros não foi
+// lida sai como FalhaEquipe, e quem grava preserva o vínculo já apurado em vez
+// de apagá-lo: era assim que um 429 tirava a entrega em dupla do relatório
+// publicado e a devolvia na coleta seguinte.
+func (c *Coletor) descobrirEquipes(ctx context.Context, alunos []turma.Aluno, exercicios []turma.Exercicio) (equipes, []MembroDesconhecido, []FalhaEquipe) {
 	if len(exercicios) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	porUsuario := map[string]turma.Aluno{}
 	for _, a := range alunos {
@@ -303,16 +420,20 @@ func (c *Coletor) descobrirEquipes(ctx context.Context, alunos []turma.Aluno, ex
 		}
 	}
 	if len(comGrupo) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var desconhecidos []MembroDesconhecido
+	var falhas []FalhaEquipe
 	out := equipes{}
 	for _, e := range exercicios {
 		type achado struct {
 			fork    gl.Projeto
 			dono    turma.Aluno
 			membros []gl.Membro
+			// erro marca a consulta que não respondeu, para separá-la do fork
+			// que de fato não tem colega dentro.
+			erro error
 		}
 		achados := make([]achado, len(comGrupo))
 
@@ -320,14 +441,17 @@ func (c *Coletor) descobrirEquipes(ctx context.Context, alunos []turma.Aluno, ex
 			a := comGrupo[i]
 			projetos, err := c.Cliente.ProjetosDoGrupo(a.Grupo)
 			if err != nil {
+				achados[i] = achado{dono: a, erro: err}
 				return
 			}
 			p, ok := acharProjeto(projetos, e, c.Config)
 			if !ok {
+				// Ausência de verdade: o aluno não bifurcou este exercício.
 				return
 			}
 			membros, err := c.Cliente.Membros(p.Completo)
 			if err != nil {
+				achados[i] = achado{fork: p, dono: a, erro: err}
 				return
 			}
 			achados[i] = achado{fork: p, dono: a, membros: membros}
@@ -338,6 +462,14 @@ func (c *Coletor) descobrirEquipes(ctx context.Context, alunos []turma.Aluno, ex
 		doExercicio := map[string]convite{}
 		for _, ac := range achados {
 			if ac.dono.GRR == "" {
+				continue
+			}
+			if ac.erro != nil {
+				falhas = append(falhas, FalhaEquipe{
+					Exercicio: e.ID, DonoGRR: ac.dono.GRR, DonoNome: ac.dono.Nome,
+					Grupo: ac.dono.Grupo, Projeto: ac.fork.Completo,
+					Erro: ac.erro.Error(),
+				})
 				continue
 			}
 			for _, m := range ac.membros {
@@ -364,7 +496,7 @@ func (c *Coletor) descobrirEquipes(ctx context.Context, alunos []turma.Aluno, ex
 		}
 	}
 	ordenarDesconhecidos(desconhecidos)
-	return out, desconhecidos
+	return out, desconhecidos, falhas
 }
 
 // ordenarDesconhecidos deixa a lista estável para o comando e o relatório não
@@ -385,11 +517,11 @@ func ordenarDesconhecidos(ds []MembroDesconhecido) {
 // não casam com nenhum aluno. É a fase 2 da coleta, isolada, para o professor
 // poder rodar sem mexer no que já foi apurado.
 func (c *Coletor) MembrosDesconhecidos(ctx context.Context, alunos []turma.Aluno, exercicios []turma.Exercicio) ([]MembroDesconhecido, error) {
-	comGrupo := c.resolverGrupos(ctx, alunos, "grupos")
+	comGrupo, _ := c.resolverGrupos(ctx, alunos, "grupos")
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	_, desconhecidos := c.descobrirEquipes(ctx, comGrupo, exercicios)
+	_, desconhecidos, _ := c.descobrirEquipes(ctx, comGrupo, exercicios)
 	return desconhecidos, ctx.Err()
 }
 
@@ -449,7 +581,7 @@ func (c *Coletor) coletarAluno(a turma.Aluno, exercicios []turma.Exercicio, eq e
 		compartilhada.Detalhe = "entrega compartilhada, fork de " + conv.Dono.Nome
 		// Empate fica com o fork próprio: é o repositório do aluno, e trocá-lo
 		// por um alheio de mesmo veredito só confundiria a correção.
-		if achou && precedencia(compartilhada.Situacao) >= precedencia(entrega.Situacao) {
+		if achou && compartilhada.Situacao.Precedencia() >= entrega.Situacao.Precedencia() {
 			entregas = append(entregas, entrega)
 			continue
 		}
@@ -481,24 +613,6 @@ func (c *Coletor) coletarAluno(a turma.Aluno, exercicios []turma.Exercicio, eq e
 // sido criado só no fork de quem bifurcou.
 func podeMelhorar(s turma.SituacaoEntrega) bool {
 	return s == turma.ForkSemCommit || s == turma.SemCommitNoPrazo || s == turma.SemRamo
-}
-
-// precedencia ordena as situações da melhor para a pior, para escolher entre o
-// fork próprio e o do colega. As de fora da escala (erro e bloqueio de conta)
-// ficam por último: não são veredito sobre o trabalho, e não devem ganhar de
-// nada.
-func precedencia(s turma.SituacaoEntrega) int {
-	switch s {
-	case turma.Entregue:
-		return 0
-	case turma.SemCommitNoPrazo:
-		return 1
-	case turma.ForkSemCommit:
-		return 2
-	case turma.SemFork:
-		return 3
-	}
-	return 99
 }
 
 // projetosDoAluno devolve os repositórios do grupo do aluno, ou o erro que

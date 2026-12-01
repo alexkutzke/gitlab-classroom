@@ -44,6 +44,15 @@ func (a *App) coletar(exercicios []turma.Exercicio) tea.Cmd {
 				detalhes = append(detalhes, fmt.Sprintf("%s: %d entrega(s) compartilhada(s)", e.ID, n))
 			}
 		}
+		// As pioras vêm primeiro: são o que costuma virar e-mail de aluno.
+		for _, r := range res.Regressoes {
+			detalhes = append([]string{"piorou, " + r.Descricao()}, detalhes...)
+		}
+		if !res.Falhas.Vazio() {
+			detalhes = append(detalhes, fmt.Sprintf(
+				"%d consulta(s) não responderam; %d entrega(s) mantida(s) como estavam. Recoletar costuma resolver.",
+				res.Falhas.Total(), res.Preservadas))
+		}
 		return fimMsg{resumo: strings.Join(partes, "; "), detalhes: detalhes, gravar: true}
 	})
 }

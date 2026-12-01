@@ -50,6 +50,8 @@ func cmdColetar() *cobra.Command {
 			limparProgresso()
 			relatarEquipes(t, exercicios)
 			relatarDesconhecidos(res.Desconhecidos)
+			relatarFalhas(res)
+			relatarRegressoes(res.Regressoes)
 
 			for _, e := range exercicios {
 				entregas := t.EntregasDoExercicio(e.ID)
@@ -106,6 +108,44 @@ func relatarDesconhecidos(ds []coleta.MembroDesconhecido) {
 	}
 	avisar("%d membro(s) de fork sem correspondência no cadastro. "+
 		"Veja `classroom equipes desconhecidos`.", len(ds))
+}
+
+// relatarFalhas avisa das consultas que não responderam.
+//
+// Elas não são veredito sobre aluno nenhum: as linhas que dependiam delas
+// ficaram como estavam, e recoletar costuma resolver. Sem o aviso, o professor
+// não teria como distinguir uma coleta inteira de uma coleta pela metade.
+func relatarFalhas(res acoes.ResumoColeta) {
+	if res.Falhas.Vazio() {
+		return
+	}
+	avisar("\n%d consulta(s) ao GitLab não responderam. Recoletar costuma resolver.", res.Falhas.Total())
+	for _, f := range res.Falhas.Alunos {
+		avisar("  grupo de %s (%s) não apurado: %s", f.Nome, f.GRR, f.Erro)
+	}
+	for _, f := range res.Falhas.Equipes {
+		alvo := f.Projeto
+		if alvo == "" {
+			alvo = f.Grupo
+		}
+		avisar("  membros de %s (fork de %s) não lidos: %s", alvo, f.DonoNome, f.Erro)
+	}
+	if res.Preservadas > 0 {
+		avisar("  %d entrega(s) mantida(s) como estavam, em vez de apuradas às cegas.", res.Preservadas)
+	}
+}
+
+// relatarRegressoes lista o que piorou desde a coleta anterior. Quase toda
+// piora vira e-mail de aluno, e o professor precisa vê-la antes de publicar a
+// tabela de entregas no material.
+func relatarRegressoes(rs []acoes.Regressao) {
+	if len(rs) == 0 {
+		return
+	}
+	avisar("\n%d entrega(s) pioraram desde a coleta anterior:", len(rs))
+	for _, r := range rs {
+		avisar("  %s", r.Descricao())
+	}
 }
 
 func nomeOuGRR(a *turma.Aluno, grr string) string {

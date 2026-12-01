@@ -18,7 +18,7 @@ import (
 
 func cmdDevolutiva() *cobra.Command {
 	var ids, grrs []string
-	var aplicar, refazer, texto, confirmar bool
+	var aplicar, refazer, texto, confirmar, respostas, todas bool
 	var prazo string
 
 	c := &cobra.Command{
@@ -35,6 +35,8 @@ func cmdDevolutiva() *cobra.Command {
 			"--texto mostra, no ensaio, o corpo que cada aluno receberia, e\n" +
 			"--aplicar --confirmar percorre a turma um a um, com a chance de editar\n" +
 			"o comentário antes de publicar.\n\n" +
+			"--respostas não publica nada: lê as issues já abertas e mostra quem\n" +
+			"comentou e continua esperando resposta do professor.\n\n" +
 			"Publicar é escrita, e escrita exige token com escopo api; o read_api da\n" +
 			"coleta não abre issue.",
 		Example: "  classroom devolutiva\n" +
@@ -42,9 +44,19 @@ func cmdDevolutiva() *cobra.Command {
 			"  classroom devolutiva --exercicio html --texto\n" +
 			"  classroom devolutiva --exercicio html --aplicar --confirmar --prazo 2026-10-05\n" +
 			"  classroom devolutiva --exercicio html --aplicar --prazo 2026-10-05\n" +
-			"  classroom devolutiva --exercicio html --grr GRR20259001 --refazer --aplicar",
+			"  classroom devolutiva --exercicio html --grr GRR20259001 --refazer --aplicar\n" +
+			"  classroom devolutiva --respostas\n" +
+			"  classroom devolutiva --respostas --exercicio html --todas",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if respostas {
+				if aplicar || confirmar || refazer {
+					return fmt.Errorf("--respostas apenas lê as issues publicadas " +
+						"e não combina com --aplicar, --confirmar nem --refazer")
+				}
+			} else if todas {
+				return fmt.Errorf("--todas mostra as três situações da consulta e só vale com --respostas")
+			}
 			if confirmar {
 				if !aplicar {
 					return fmt.Errorf("--confirmar revisa antes de publicar e só vale com --aplicar")
@@ -56,6 +68,9 @@ func cmdDevolutiva() *cobra.Command {
 			s, t, err := abrir()
 			if err != nil {
 				return err
+			}
+			if respostas {
+				return consultarRespostas(cmd, t, ids, grrs, todas, texto)
 			}
 			if len(ids) == 0 {
 				listarDevolutivas(t)
@@ -121,6 +136,8 @@ func cmdDevolutiva() *cobra.Command {
 	c.Flags().StringVar(&prazo, "prazo", "", "data até quando o aluno pode comentar (AAAA-MM-DD)")
 	c.Flags().BoolVar(&texto, "texto", false, "mostra o corpo que cada aluno receberia, em vez da tabela")
 	c.Flags().BoolVar(&confirmar, "confirmar", false, "revisa aluno a aluno antes de cada publicação (exige --aplicar)")
+	c.Flags().BoolVar(&respostas, "respostas", false, "mostra quem comentou na issue da devolutiva e espera resposta")
+	c.Flags().BoolVar(&todas, "todas", false, "com --respostas, inclui as respondidas e as sem resposta")
 	return c
 }
 

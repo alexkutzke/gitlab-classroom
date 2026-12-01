@@ -21,6 +21,9 @@ type clienteIssues struct {
 	criadas   []criada
 	comentada []comentada
 	proximo   int64
+	// notas são os comentários já existentes em cada issue, por "projeto|iid".
+	notas     map[string][]gl.ComentarioIssue
+	erroNotas error
 }
 
 type criada struct {
@@ -50,6 +53,15 @@ func (c *clienteIssues) CriarIssue(projeto, titulo, corpo string) (gl.Issue, err
 func (c *clienteIssues) ComentarIssue(projeto string, iid int64, corpo string) error {
 	c.comentada = append(c.comentada, comentada{projeto, iid, corpo})
 	return nil
+}
+
+// notas guarda os comentários de cada issue, por "projeto|iid". É o que a
+// consulta de respostas lê.
+func (c *clienteIssues) ComentariosDaIssue(projeto string, iid int64) ([]gl.ComentarioIssue, error) {
+	if c.erroNotas != nil {
+		return nil, c.erroNotas
+	}
+	return c.notas[fmt.Sprintf("%s|%d", projeto, iid)], nil
 }
 
 func (c *clienteIssues) Renovar()                                     {}

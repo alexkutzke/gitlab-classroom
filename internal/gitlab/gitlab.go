@@ -62,6 +62,17 @@ type Issue struct {
 	URL    string
 }
 
+// ComentarioIssue é um comentário de issue, do jeito que interessa aqui.
+type ComentarioIssue struct {
+	// Autor é o username de quem escreveu.
+	Autor string
+	Data  time.Time
+	Texto string
+	// Sistema marca o comentário gerado pelo GitLab, como mudança de rótulo
+	// ou fechamento. Não é fala de ninguém e não entra na classificação.
+	Sistema bool
+}
+
 // Cliente é o que a coleta consome. As implementações precisam ser seguras
 // para uso concorrente: a coleta roda vários alunos ao mesmo tempo.
 type Cliente interface {
@@ -106,6 +117,10 @@ type Cliente interface {
 	CriarIssue(projeto, titulo, corpo string) (Issue, error)
 	// ComentarIssue acrescenta um comentário a uma issue existente.
 	ComentarIssue(projeto string, iid int64, corpo string) error
+	// ComentariosDaIssue lista os comentários de uma issue, em ordem de
+	// criação. É por eles que se sabe quem respondeu por último, e portanto
+	// quem continua esperando o professor.
+	ComentariosDaIssue(projeto string, iid int64) ([]ComentarioIssue, error)
 	// Renovar descarta as listagens memorizadas.
 	//
 	// O cache existe para os oito trabalhadores de uma coleta não pedirem a
@@ -140,6 +155,7 @@ type clienteAPI struct {
 	ramos    *cache[[]string]
 	membros  *cache[[]Membro]
 	issues   *cache[[]Issue]
+	notas    *cache[[]ComentarioIssue]
 }
 
 // Renovar descarta as listagens memorizadas na sessão anterior.
@@ -150,6 +166,7 @@ func (g *clienteAPI) Renovar() {
 	g.ramos.limpar()
 	g.membros.limpar()
 	g.issues.limpar()
+	g.notas.limpar()
 }
 
 // Novo abre um cliente autenticado.
@@ -173,6 +190,7 @@ func Novo(host, token string) (Cliente, error) {
 		ramos:    novoCache[[]string](),
 		membros:  novoCache[[]Membro](),
 		issues:   novoCache[[]Issue](),
+		notas:    novoCache[[]ComentarioIssue](),
 	}, nil
 }
 
@@ -433,6 +451,46 @@ func (g *clienteAPI) ComentarIssue(projeto string, iid int64, corpo string) erro
 			fmt.Sprintf("comentando a issue %d de %s", iid, projeto))
 	}
 	return nil
+}
+
+// ComentariosDaIssue lista os comentários de uma issue, do mais antigo para o
+// mais recente.
+//
+// Custa uma requisição por issue, então a varredura de respostas se restringe
+// com --exercicio em vez de percorrer o semestre inteiro a cada consulta.
+func (g *clienteAPI) ComentariosDaIssue(projeto string, iid int64) ([]ComentarioIssue, error) {
+	chave := fmt.Sprintf("%s|%d", projeto, iid)
+	return g.notas.obter(chave, func() ([]ComentarioIssue, error) {
+		var out []ComentarioIssue
+		opt := &api.ListIssueNotesOptions{
+			OrderBy:     api.Ptr("created_at"),
+			Sort:        api.Ptr("asc"),
+			ListOptions: api.ListOptions{PerPage: porPagina, Page: 1},
+		}
+		for {
+			ns, resp, err := g.c.Notes.ListIssueNotes(projeto, iid, opt)
+			if err != nil {
+				return nil, traduzirErroDeIssue(err, resp,
+					fmt.Sprintf("lendo os comentários da issue %d de %s", iid, projeto))
+			}
+			for _, n := range ns {
+				c := ComentarioIssue{
+					Autor:   n.Author.Username,
+					Texto:   n.Body,
+					Sistema: n.System,
+				}
+				if n.CreatedAt != nil {
+					c.Data = *n.CreatedAt
+				}
+				out = append(out, c)
+			}
+			if resp == nil || resp.NextPage == 0 {
+				break
+			}
+			opt.Page = resp.NextPage
+		}
+		return out, nil
+	})
 }
 
 func converterGrupo(g *api.Group) Grupo {

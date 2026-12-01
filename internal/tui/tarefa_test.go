@@ -78,6 +78,10 @@ func (c *clienteFalso) CriarIssue(projeto, titulo, corpo string) (gl.Issue, erro
 
 func (c *clienteFalso) ComentarIssue(projeto string, iid int64, corpo string) error { return nil }
 
+func (c *clienteFalso) ComentariosDaIssue(projeto string, iid int64) ([]gl.ComentarioIssue, error) {
+	return nil, nil
+}
+
 func clienteComEntrega() *clienteFalso {
 	grupo := "ds122-2026-2-n-grr20259001"
 	fork := grupo + "/ds122-prepare-assignment"

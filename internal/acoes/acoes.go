@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -218,6 +219,108 @@ type ResumoColeta struct {
 	// Desconhecidos são os membros de fork que não casam com aluno nenhum.
 	// Cada um é uma entrega em dupla que ficou sem dono.
 	Desconhecidos []coleta.MembroDesconhecido
+	// Falhas são as consultas que não responderam. Elas não são veredito
+	// sobre aluno nenhum.
+	Falhas coleta.Falhas
+	// Preservadas conta as linhas mantidas como estavam porque a consulta que
+	// as apuraria falhou.
+	Preservadas int
+	// Regressoes são as pioras em relação ao que já estava gravado. Quase toda
+	// regressão vira e-mail de aluno, e o professor precisa saber dela antes de
+	// publicar a tabela.
+	Regressoes []Regressao
+}
+
+// Regressao é a entrega que piorou entre uma coleta e a seguinte.
+type Regressao struct {
+	Exercicio string
+	GRR       string
+	Nome      string
+	De        turma.SituacaoEntrega
+	Para      turma.SituacaoEntrega
+	// PerdeuDupla marca o aluno que entregava no fork de um colega e deixou de
+	// aparecer como membro dele.
+	PerdeuDupla bool
+}
+
+// Descricao resume a regressão em uma linha, para o terminal e para a tela de
+// tarefas.
+func (r Regressao) Descricao() string {
+	quem := r.Nome
+	if quem == "" {
+		quem = r.GRR
+	}
+	if r.De == r.Para && r.PerdeuDupla {
+		return fmt.Sprintf("%s: %s deixou de constar na entrega em dupla", r.Exercicio, quem)
+	}
+	txt := fmt.Sprintf("%s: %s passou de %s para %s",
+		r.Exercicio, quem, r.De.Rotulo(), r.Para.Rotulo())
+	if r.PerdeuDupla {
+		txt += ", e saiu da entrega em dupla"
+	}
+	return txt
+}
+
+// estadoAnterior fotografa entregas e vínculos antes da regravação, por
+// exercício e por GRR. É com ele que a coleta preserva o que não conseguiu
+// apurar e descobre o que piorou.
+type estadoAnterior struct {
+	entregas map[string]map[string]turma.Entrega
+	vinculos map[string]map[string]turma.Vinculo
+}
+
+func fotografar(t *turma.Turma, exercicios []turma.Exercicio) estadoAnterior {
+	ant := estadoAnterior{
+		entregas: map[string]map[string]turma.Entrega{},
+		vinculos: map[string]map[string]turma.Vinculo{},
+	}
+	for _, e := range exercicios {
+		entregas := map[string]turma.Entrega{}
+		for _, en := range t.EntregasDoExercicio(e.ID) {
+			entregas[en.GRR] = en
+		}
+		ant.entregas[e.ID] = entregas
+		ant.vinculos[e.ID] = t.VinculosDoExercicio(e.ID)
+	}
+	return ant
+}
+
+// afetados lista, por exercício, os alunos cuja apuração desta rodada saiu de
+// uma consulta que não respondeu.
+//
+// Não basta marcar o dono do fork que não pôde ser lido: quem entregava dentro
+// dele aparece como sem_fork justamente por causa da falha, e é essa a linha
+// que o relatório publicado mostra errada.
+func afetados(ant estadoAnterior, exercicios []turma.Exercicio, f coleta.Falhas) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	marcar := func(exercicio, grr string) {
+		if out[exercicio] == nil {
+			out[exercicio] = map[string]bool{}
+		}
+		out[exercicio][grr] = true
+	}
+	// Quem apontava para este dono no exercício também fica sem apuração.
+	comDono := func(exercicio, dono string) {
+		for grr, v := range ant.vinculos[exercicio] {
+			if v.Dono == dono {
+				marcar(exercicio, grr)
+			}
+		}
+	}
+
+	for _, fe := range f.Equipes {
+		marcar(fe.Exercicio, fe.DonoGRR)
+		comDono(fe.Exercicio, fe.DonoGRR)
+	}
+	// A resolução de grupo é por aluno, e não por exercício: quando ela falha,
+	// o fork dele não é varrido em exercício nenhum.
+	for _, fa := range f.Alunos {
+		for _, e := range exercicios {
+			marcar(e.ID, fa.GRR)
+			comDono(e.ID, fa.GRR)
+		}
+	}
+	return out
 }
 
 // Coletar percorre o GitLab e aplica na turma as entregas e os vínculos de
@@ -252,22 +355,30 @@ func Coletar(ctx context.Context, t *turma.Turma, cli gl.Cliente, exercicios []t
 		return res, err
 	}
 
+	// A foto do estado anterior é tirada antes de qualquer regravação. Ela
+	// serve a duas coisas: repor o que a coleta não conseguiu apurar, e dizer
+	// o que piorou nesta rodada.
+	ant := fotografar(t, exercicios)
+	semApuracao := afetados(ant, exercicios, saida.Falhas)
+
 	AplicarAlunos(t, saida.Alunos)
 	for _, e := range exercicios {
 		var entregas []turma.Entrega
 		for _, en := range saida.Entregas {
-			if en.Exercicio == e.ID {
-				entregas = append(entregas, en)
+			if en.Exercicio != e.ID {
+				continue
 			}
+			if anterior, ok := preservar(ant, semApuracao, en); ok {
+				entregas = append(entregas, anterior)
+				res.Preservadas++
+				continue
+			}
+			entregas = append(entregas, en)
 		}
 		t.SubstituirEntregas(e.ID, entregas)
 
-		var vinculos []turma.Vinculo
-		for _, v := range saida.Vinculos {
-			if v.Exercicio == e.ID {
-				vinculos = append(vinculos, v)
-			}
-		}
+		vinculos := vinculosDoExercicio(saida.Vinculos, e.ID)
+		vinculos = reporVinculos(vinculos, ant, semApuracao, e.ID)
 		t.SubstituirVinculosDescobertos(e.ID, vinculos)
 
 		contagem := map[turma.SituacaoEntrega]int{}
@@ -278,7 +389,103 @@ func Coletar(ctx context.Context, t *turma.Turma, cli gl.Cliente, exercicios []t
 		res.Compartilhadas[e.ID] = len(t.VinculosDoExercicio(e.ID))
 	}
 	res.Desconhecidos = saida.Desconhecidos
+	res.Falhas = saida.Falhas
+	res.Regressoes = regressoes(t, ant, exercicios)
 	return res, nil
+}
+
+// preservar decide se a linha apurada agora cede lugar à da rodada anterior.
+//
+// Só cede a que ficou pior por causa de uma consulta que falhou. Piora de
+// verdade continua entrando, e resultado igual ou melhor também: o aluno que
+// aparece como membro do fork do colega nesta rodada não pode ser escondido
+// pelo sem_fork de antes.
+func preservar(ant estadoAnterior, semApuracao map[string]map[string]bool, nova turma.Entrega) (turma.Entrega, bool) {
+	if !semApuracao[nova.Exercicio][nova.GRR] {
+		return turma.Entrega{}, false
+	}
+	anterior, ok := ant.entregas[nova.Exercicio][nova.GRR]
+	if !ok {
+		// Sem registro anterior não há o que preservar, e deixar a linha de
+		// fora esconderia o aluno do relatório.
+		return turma.Entrega{}, false
+	}
+	if !nova.Situacao.PiorQue(anterior.Situacao) {
+		return turma.Entrega{}, false
+	}
+	return anterior, true
+}
+
+func vinculosDoExercicio(todos []turma.Vinculo, exercicio string) []turma.Vinculo {
+	var out []turma.Vinculo
+	for _, v := range todos {
+		if v.Exercicio == exercicio {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// reporVinculos devolve os vínculos descobertos desta rodada mais os da
+// anterior que a coleta não teve como confirmar.
+//
+// Vínculo e entrega andam juntos: a entrega preservada aponta para o fork do
+// dono, e sem o vínculo o clone e a nota iriam para o lugar errado.
+func reporVinculos(novos []turma.Vinculo, ant estadoAnterior, semApuracao map[string]map[string]bool, exercicio string) []turma.Vinculo {
+	temNovo := map[string]bool{}
+	for _, v := range novos {
+		temNovo[v.GRR] = true
+	}
+	for grr := range semApuracao[exercicio] {
+		if temNovo[grr] {
+			continue
+		}
+		v, ok := ant.vinculos[exercicio][grr]
+		if !ok || v.Origem != turma.VinculoDescoberto {
+			continue
+		}
+		novos = append(novos, v)
+	}
+	return novos
+}
+
+// regressoes compara o que ficou gravado com a foto anterior e lista as
+// pioras, em ordem estável.
+//
+// Coleta inicial não gera regressão: sem entrega anterior não há com o que
+// comparar.
+func regressoes(t *turma.Turma, ant estadoAnterior, exercicios []turma.Exercicio) []Regressao {
+	var out []Regressao
+	for _, e := range exercicios {
+		vinculos := t.VinculosDoExercicio(e.ID)
+		for _, nova := range t.EntregasDoExercicio(e.ID) {
+			anterior, ok := ant.entregas[e.ID][nova.GRR]
+			if !ok {
+				continue
+			}
+			_, tinhaDupla := ant.vinculos[e.ID][nova.GRR]
+			_, temDupla := vinculos[nova.GRR]
+			perdeu := tinhaDupla && !temDupla
+			if !perdeu && !nova.Situacao.PiorQue(anterior.Situacao) {
+				continue
+			}
+			r := Regressao{
+				Exercicio: e.ID, GRR: nova.GRR,
+				De: anterior.Situacao, Para: nova.Situacao, PerdeuDupla: perdeu,
+			}
+			if a, ok := t.AlunoPorGRR(nova.GRR); ok {
+				r.Nome = a.Nome
+			}
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Exercicio != out[j].Exercicio {
+			return out[i].Exercicio < out[j].Exercicio
+		}
+		return out[i].GRR < out[j].GRR
+	})
+	return out
 }
 
 // MembrosDesconhecidos lista quem foi adicionado aos forks da turma sem casar

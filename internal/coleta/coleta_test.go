@@ -33,6 +33,9 @@ type clienteFalso struct {
 	// erroProjetos imita a falha de leitura de um grupo específico, sem
 	// derrubar a leitura dos demais.
 	erroProjetos map[string]error
+	// erroGrupos imita a listagem de grupos do professor indisponível, que é a
+	// falha capaz de rebaixar a turma inteira para grupo_invisivel.
+	erroGrupos error
 	// renovacoes conta os pedidos de descarte do cache.
 	renovacoes int
 }
@@ -70,6 +73,9 @@ func (c *clienteFalso) MembroDoGrupo(caminho string) (bool, error) {
 // GruposComAcesso imita o filtro do GitLab: devolve os grupos do professor
 // cujo caminho contém a busca.
 func (c *clienteFalso) GruposComAcesso(busca string) ([]gl.Grupo, error) {
+	if c.erroGrupos != nil {
+		return nil, c.erroGrupos
+	}
 	if busca == "" {
 		return c.meus, nil
 	}
@@ -122,6 +128,10 @@ func (c *clienteFalso) CriarIssue(projeto, titulo, corpo string) (gl.Issue, erro
 }
 
 func (c *clienteFalso) ComentarIssue(projeto string, iid int64, corpo string) error { return nil }
+
+func (c *clienteFalso) ComentariosDaIssue(projeto string, iid int64) ([]gl.ComentarioIssue, error) {
+	return nil, nil
+}
 
 const grupoAna = "ds122-2026-2-n-grr20259001"
 
@@ -881,6 +891,102 @@ func TestFalhaNaDescobertaDeEquipesNaoDerrubaAColeta(t *testing.T) {
 	}
 	if e := entregaDe(t, res, "GRR20259002"); e.Situacao != turma.SemFork {
 		t.Errorf("situação de Bruno = %v, queria sem_fork", e.Situacao)
+	}
+}
+
+// A entrega em dupla some quando a consulta de membros falha, e isso é
+// inevitável dentro da coleta. O que ela não pode fazer é calar: a falha
+// declarada é o que permite a quem grava preservar o vínculo da rodada
+// anterior em vez de apagá-lo.
+func TestFalhaNaDescobertaDeEquipesEDeclarada(t *testing.T) {
+	c := duplaFalsa()
+	c.erroMembros = errors.New("indisponível")
+
+	res := coletarDupla(t, c)
+
+	if len(res.Falhas.Equipes) != 1 {
+		t.Fatalf("falhas de equipe = %+v, queria uma", res.Falhas.Equipes)
+	}
+	f := res.Falhas.Equipes[0]
+	if f.Exercicio != "html" || f.DonoGRR != "GRR20259001" {
+		t.Errorf("falha = %+v, queria o fork de Ana em html", f)
+	}
+	if f.Projeto != grupoAna+"/ds122-html-assignment" {
+		t.Errorf("projeto = %q, queria o fork que não pôde ser lido", f.Projeto)
+	}
+	if f.Erro == "" {
+		t.Error("a falha precisa carregar o erro, que é o que o professor lê")
+	}
+	if len(res.Falhas.Alunos) != 0 {
+		t.Errorf("a fase 1 correu inteira: %+v", res.Falhas.Alunos)
+	}
+}
+
+// Aluno que de fato não é mais membro do fork do colega não gera falha: é
+// resposta negativa legítima, e o vínculo tem de cair.
+func TestSaidaDaDuplaNaoEFalha(t *testing.T) {
+	c := duplaFalsa()
+	fork := grupoAna + "/ds122-html-assignment"
+	c.membros[fork] = []gl.Membro{{Usuario: "grr20259001", NivelAcesso: 50}}
+
+	res := coletarDupla(t, c)
+
+	if !res.Falhas.Vazio() {
+		t.Errorf("falhas = %+v, queria nenhuma", res.Falhas)
+	}
+	if len(res.Vinculos) != 0 {
+		t.Errorf("vínculos = %+v, queria nenhum", res.Vinculos)
+	}
+}
+
+// A listagem de grupos do professor indisponível não pode rebaixar a turma
+// para grupo_invisivel, porque o rótulo é gravado no cadastro e na coleta
+// seguinte o fork do aluno deixa de ser varrido.
+func TestFalhaNaResolucaoDeGrupoPreservaOCadastro(t *testing.T) {
+	c := baseFalsa()
+	c.erroGrupos = errors.New("429: limite de requisições")
+	delete(c.grupos, grupoAna) // a consulta direta também não acha
+
+	aluna := ana()
+	aluna.Grupo = grupoAna
+	aluna.SituacaoConta = turma.ContaOK
+
+	col := &Coletor{Cliente: c, Config: configExemplo()}
+	res, err := col.Coletar(context.Background(), []turma.Aluno{aluna}, []turma.Exercicio{exercicioExemplo()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Alunos[0].Grupo != grupoAna {
+		t.Errorf("grupo = %q, queria o do cadastro preservado", res.Alunos[0].Grupo)
+	}
+	if res.Alunos[0].SituacaoConta != turma.ContaOK {
+		t.Errorf("conta = %v, queria a do cadastro preservada", res.Alunos[0].SituacaoConta)
+	}
+	if len(res.Falhas.Alunos) != 1 || res.Falhas.Alunos[0].GRR != "GRR20259001" {
+		t.Fatalf("falhas de aluno = %+v, queria a de Ana", res.Falhas.Alunos)
+	}
+	if res.Falhas.Alunos[0].Erro == "" {
+		t.Error("a falha precisa carregar o erro")
+	}
+}
+
+// Grupo que de fato não existe continua sendo grupo_invisivel, sem falha
+// nenhuma: é resposta, e não ausência de resposta.
+func TestGrupoInexistenteNaoEFalha(t *testing.T) {
+	c := baseFalsa()
+	delete(c.grupos, grupoAna)
+	c.meus = nil
+
+	col := &Coletor{Cliente: c, Config: configExemplo()}
+	res, err := col.Coletar(context.Background(), []turma.Aluno{ana()}, []turma.Exercicio{exercicioExemplo()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Falhas.Vazio() {
+		t.Errorf("falhas = %+v, queria nenhuma", res.Falhas)
+	}
+	if res.Alunos[0].SituacaoConta != turma.ContaGrupoInvisivel {
+		t.Errorf("conta = %v, queria grupo_invisivel", res.Alunos[0].SituacaoConta)
 	}
 }
 

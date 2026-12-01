@@ -182,7 +182,8 @@ const (
 	SemCommitNoPrazo SituacaoEntrega = "sem_commit_no_prazo"
 	// SemRamo é fork sem o ramo que o exercício pede (coluna ramo). Na
 	// reentrega, é o aluno que não pediu reentrega e mantém a nota já
-	// lançada: não é veredito de falta, e por isso fica fora das pendências.
+	// lançada: não é veredito de falta, e por isso fica fora das pendências
+	// e das pioras da coleta.
 	SemRamo  SituacaoEntrega = "sem_ramo"
 	Entregue SituacaoEntrega = "entregue"
 	// Erro é falha de rede ou de API, e não um veredito sobre o aluno.
@@ -202,6 +203,38 @@ var rotulos = map[SituacaoEntrega]string{
 	SemRamo:          "sem o ramo do exercício",
 	Entregue:         "entregue",
 	Erro:             "erro na coleta",
+}
+
+// Precedencia ordena as situações da melhor para a pior. Serve para escolher
+// entre duas apurações do mesmo aluno, como o fork próprio e o do colega de
+// dupla, ou a coleta de agora e a da rodada anterior.
+//
+// As de fora da escala (erro e os bloqueios de conta) ficam por último: não
+// são veredito sobre o trabalho, e não devem ganhar de nada.
+func (s SituacaoEntrega) Precedencia() int {
+	switch s {
+	case Entregue:
+		return 0
+	case SemCommitNoPrazo:
+		return 1
+	case ForkSemCommit:
+		return 2
+	case SemFork:
+		return 3
+	}
+	return 99
+}
+
+// PiorQue informa se a situação é um rebaixamento em relação à outra.
+//
+// Chegar a sem_ramo não é rebaixamento. Cadastrar o ramo da reentrega faz
+// toda a turma que não pediu reentrega passar de entregue a sem_ramo na
+// coleta seguinte, e listar isso como piora soterraria as pioras de verdade.
+func (s SituacaoEntrega) PiorQue(outra SituacaoEntrega) bool {
+	if s == SemRamo {
+		return false
+	}
+	return s.Precedencia() > outra.Precedencia()
 }
 
 // Rotulo devolve a descrição da situação em português.

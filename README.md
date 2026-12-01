@@ -202,9 +202,9 @@ do fork.
 
 Fork sem o ramo fica como `sem_ramo`, com o ramo esperado no detalhe. Na
 reentrega, é o aluno que não pediu reentrega e mantém a nota já lançada: não
-entra nas pendências do painel e tem contagem própria no `classroom resumo`
-(`sem_ramo` no JSON). Na tabela publicada pelo `relatorio`, aparece como "sem
-reentrega". A coleta regrava
+entra nas pendências do painel, não conta como piora na saída da coleta e tem
+contagem própria no `classroom resumo` (`sem_ramo` no JSON). Na tabela
+publicada pelo `relatorio`, aparece como "sem reentrega". A coleta regrava
 `entregas.csv`, então a linha desse aluno deixa de mostrar o commit avaliado
 antes; a nota, em `notas.csv`, não muda.
 
@@ -405,6 +405,41 @@ aluno receberia a devolutiva em duplicata.
 
 `--confirmar` exige `--aplicar` e terminal interativo. Num script, o comando
 recusa com erro em vez de ficar parado esperando uma resposta que não vem.
+
+#### Acompanhar as respostas do aluno
+
+A issue fica aberta e o aluno responde nela, mas a resposta chega ao professor
+como e-mail no meio dos outros, e o GitLab só cria item em Tarefas quando há
+menção direta. `--respostas` lê as issues publicadas e monta a fila de quem
+comentou e continua esperando:
+
+```bash
+classroom devolutiva --respostas                    # todas as publicadas
+classroom devolutiva --respostas --exercicio html   # só de um exercício
+classroom devolutiva --respostas --todas            # inclui respondidas e sem resposta
+classroom devolutiva --respostas --texto            # o comentário do aluno por inteiro
+```
+
+A classificação sai da própria issue, e não de marca gravada aqui. A issue em
+que ninguém comentou é `sem resposta`; aquela cujo comentário mais recente não
+é do professor é `aguardando`; aquela em que o professor falou por último é
+`respondida`. Comentário de sistema, como mudança de rótulo, fica fora da
+conta, e comentário de terceiro conta como do aluno, que é o caso do colega de
+dupla. Issue fechada some da lista: se você fechou, o assunto acabou.
+
+A saída padrão traz só quem aguarda, do comentário mais antigo para o mais
+recente, porque quem espera há mais tempo é quem precisa de resposta. Com
+`--todas`, as três situações aparecem, cada uma em sua seção.
+
+Responder ao aluno fora da issue, em aula ou por e-mail, deixa a linha em
+`aguardando` para sempre. O conserto é comentar na própria issue que o assunto
+foi tratado, o que ainda tem a vantagem de deixar o registro com o aluno. Não
+existe "marcar como respondida" local justamente para a verdade não passar a
+morar em dois lugares.
+
+A consulta não publica nada e recusa `--aplicar`, `--confirmar` e `--refazer`.
+Custa uma requisição de comentários por issue, então a consulta de rotina é a
+de um exercício, logo depois de publicar a rodada.
 
 ### Planilha de notas
 

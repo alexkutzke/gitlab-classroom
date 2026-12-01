@@ -408,3 +408,13 @@ func TestRepoComVariasPartesNaoResolveSozinho(t *testing.T) {
 		t.Errorf("ExerciciosDoRepo = %d partes, queria 3", len(partes))
 	}
 }
+
+// Cadastrar o ramo da reentrega leva quem não pediu de entregue a sem_ramo.
+// Contar isso como piora soterraria as pioras de verdade na saída da coleta.
+func TestSemRamoNaoEhPiora(t *testing.T) {
+	for _, antes := range []SituacaoEntrega{Entregue, SemCommitNoPrazo, ForkSemCommit} {
+		if SemRamo.PiorQue(antes) {
+			t.Errorf("sem_ramo depois de %s contou como piora", antes)
+		}
+	}
+}
