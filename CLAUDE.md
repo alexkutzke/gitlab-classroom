@@ -629,10 +629,29 @@ go test ./...
 go install ./cmd/classroom
 ```
 
-Branch `main`, com o remote `origin` em
-`git@github.com:alexkutzke/gitlab-classroom.git`. O repositório guarda só o
-código: os dados da turma ficam fora dele, conforme "Privacidade".
+Branch `main`, com o `origin` em
+`ssh://git@git.kutzke.com.br:2222/alexkutzke/gitlab-classroom.git`, no Forgejo
+auto-hospedado, e o remote `github` em
+`git@github.com:alexkutzke/gitlab-classroom.git` como espelho. O repositório
+guarda só o código: os dados da turma ficam fora dele, conforme "Privacidade".
 
 `go install ./cmd/classroom` é o que atualiza o binário usado no terminal.
 Depois de mexer no código, rodar isso, senão o `classroom` chamado de dentro de
 `ds122_n/` ou `ds122_t/` continua sendo o antigo.
+
+## Situação da frente
+
+Encerrada no hub `~/projetos` em 03/12/2026. A aplicação está em uso e
+funcionando: o último commit é de 01/12/2026, e foi com ela que as entregas do
+DS122 de 2026-02 foram recolhidas e corrigidas. Encerrar aqui significa só que
+o atalho saiu de `~/projetos`, porque o desenvolvimento estacionou, e não que o
+projeto morreu.
+
+O caminho real é `/home/alex/code/gitlab-classroom`, e é por ele que se abre a
+sessão. Se o desenvolvimento voltar, a skill `abertura-de-projeto` recria o
+link no hub.
+
+Não havia memória do Claude Code a promover: a pasta
+`~/.claude/projects/-home-alex-code-gitlab-classroom/memory/` estava vazia, e
+todo o conhecimento da frente já estava neste arquivo. Os transcripts das 11
+sessões continuam no mesmo diretório.
